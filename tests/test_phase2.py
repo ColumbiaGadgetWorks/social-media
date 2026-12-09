@@ -15,6 +15,7 @@ from studio import db as db_mod
 from studio import posts as post_svc
 from studio.media import process, store_upload
 from studio.models import Event, MediaAsset, PendingAlert, Post, User
+from studio.publishers.bluesky import PublishError
 from studio.publishers.meta import FacebookClient, InstagramClient, ThreadsClient
 from studio.publishers.website import WebsiteClient, build_files, description_from
 from studio.security import Actor
@@ -213,37 +214,109 @@ def test_website_files_follow_site_conventions(app2):
     assert max(img.size) <= 1600 and not img.getexif()
 
 
-def test_website_publish_makes_one_commit(app2):
-    seen = []
+class FakeGitHub:
+    """Just enough of GitHub's REST API for the website publisher's PR flow."""
 
-    def gh(request: httpx.Request):
+    def __init__(self, checks=("in_progress", "success"), prs=None):
+        self.seen, self.checks, self.prs = [], list(checks), prs or []
+        self.merged = False
+
+    def __call__(self, request: httpx.Request):
         path = request.url.path.replace("/repos/ColumbiaGadgetWorks/website/", "")
-        seen.append((request.method, path))
+        self.seen.append((request.method, path))
         assert request.headers["Authorization"] == "Bearer GHTOKEN"
+        body = json.loads(request.content) if request.content else {}
         if path.startswith("contents/"):
             return httpx.Response(200 if path.endswith("open-house.md") else 404, json={})
         if path == "git/ref/heads/main":
             return httpx.Response(200, json={"object": {"sha": "HEAD1"}})
+        if path == "git/ref/heads/studio/news-post-1":
+            return httpx.Response(404, json={})
         if path == "git/commits/HEAD1":
             return httpx.Response(200, json={"tree": {"sha": "TREE1"}})
         if path == "git/blobs":
-            return httpx.Response(201, json={"sha": f"BLOB{len(seen)}"})
+            return httpx.Response(201, json={"sha": f"BLOB{len(self.seen)}"})
         if path == "git/trees":
-            assert json.loads(request.content)["base_tree"] == "TREE1"
+            assert body["base_tree"] == "TREE1"
             return httpx.Response(201, json={"sha": "TREE2"})
         if path == "git/commits":
-            assert json.loads(request.content)["parents"] == ["HEAD1"]
+            assert body["parents"] == ["HEAD1"]
             return httpx.Response(201, json={"sha": "COMMIT2"})
-        if path == "git/refs/heads/main":
-            return httpx.Response(200, json={})
+        if path == "git/refs":
+            assert body == {"ref": "refs/heads/studio/news-post-1", "sha": "COMMIT2"}
+            return httpx.Response(201, json={})
+        if path == "pulls" and request.method == "GET":
+            assert request.url.params["head"] == "ColumbiaGadgetWorks:studio/news-post-1"
+            return httpx.Response(200, json=self.prs)
+        if path == "pulls":
+            assert body["head"] == "studio/news-post-1" and body["base"] == "main"
+            return httpx.Response(201, json={"number": 7, "html_url": "https://github.com/pr/7", "state": "open"})
+        if path == "pulls/7/files":
+            return httpx.Response(200, json=[{"filename": "assets/img/open-house-2.jpg"}, {"filename": "content/news/open-house-2.md"}])
+        if path == "pulls/7":
+            return httpx.Response(200, json={"head": {"sha": "COMMIT2"}})
+        if path == "commits/COMMIT2/check-runs":
+            state = self.checks.pop(0) if len(self.checks) > 1 else self.checks[0]
+            done = state not in ("queued", "in_progress")
+            runs = [{"name": n, "status": "completed" if done else state, "conclusion": state if done else None}
+                    for n in ("build", "worker-tests")]
+            return httpx.Response(200, json={"check_runs": runs})
+        if path == "pulls/7/merge":
+            assert body["sha"] == "COMMIT2" and body["merge_method"] == "squash"
+            self.merged = True
+            return httpx.Response(200, json={"sha": "MERGED3"})
+        if path == "git/refs/heads/studio/news-post-1" and request.method == "DELETE":
+            return httpx.Response(422, json={"message": "Reference does not exist"})
         return httpx.Response(500)
 
+
+def _website(gh: FakeGitHub) -> WebsiteClient:
+    return WebsiteClient(http=httpx.Client(transport=httpx.MockTransport(gh)), sleep=lambda s: None)
+
+
+def test_website_publish_goes_through_a_pr(app2):
+    gh = FakeGitHub()
     post_id = approved_post({"website": "Come see the shop."}, title="Open house")
     s, v = version_of(post_id, "website")
-    url, sha = WebsiteClient(http=httpx.Client(transport=httpx.MockTransport(gh))).publish(v)
+    assert post_id == 1
+    url, sha = _website(gh).publish(v)
     s.close()
     assert url == "https://columbiagadgetworks.org/news/open-house-2/"  # open-house.md already existed
-    assert sha == "COMMIT2" and ("PATCH", "git/refs/heads/main") in seen
+    assert sha == "MERGED3" and gh.merged
+    assert ("PATCH", "git/refs/heads/main") not in gh.seen  # never writes main directly
+    assert gh.seen.count(("GET", "commits/COMMIT2/check-runs")) == 2  # waited for the pending checks
+
+
+def test_website_publish_stops_when_checks_fail(app2):
+    gh = FakeGitHub(checks=("failure",))
+    post_id = approved_post({"website": "Come see the shop."}, title="Open house")
+    s, v = version_of(post_id, "website")
+    with pytest.raises(PublishError, match="checks failed.*https://github.com/pr/7"):
+        _website(gh).publish(v)
+    s.close()
+    assert not gh.merged
+
+
+def test_website_retry_reuses_the_open_pr(app2):
+    gh = FakeGitHub(checks=("success",), prs=[{"number": 7, "html_url": "https://github.com/pr/7", "state": "open"}])
+    post_id = approved_post({"website": "Come see the shop."}, title="Open house")
+    s, v = version_of(post_id, "website")
+    url, sha = _website(gh).publish(v)
+    s.close()
+    assert url.endswith("/news/open-house-2/") and sha == "MERGED3"
+    assert ("POST", "pulls") not in gh.seen and ("POST", "git/commits") not in gh.seen
+
+
+def test_website_retry_after_merge_does_not_post_twice(app2):
+    merged = {"number": 7, "html_url": "https://github.com/pr/7", "state": "closed",
+              "merged_at": "2026-12-09T18:00:00Z", "merge_commit_sha": "MERGED3"}
+    gh = FakeGitHub(prs=[merged])
+    post_id = approved_post({"website": "Come see the shop."}, title="Open house")
+    s, v = version_of(post_id, "website")
+    url, sha = _website(gh).publish(v)
+    s.close()
+    assert url.endswith("/news/open-house-2/") and sha == "MERGED3"
+    assert not gh.merged and ("POST", "pulls") not in gh.seen
 
 
 def test_website_blocks_script_html(app2):
