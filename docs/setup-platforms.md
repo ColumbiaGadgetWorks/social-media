@@ -73,12 +73,16 @@ onto a blurred background instead of cropping them. Videos post as Reels.
 ## 4. Website news posts
 
 1. GitHub → Settings → Developer settings → **Fine-grained tokens** → Generate. Resource owner:
-   ColumbiaGadgetWorks. Repository access: only `website`. Permissions: **Contents: Read and write**.
+   ColumbiaGadgetWorks. Repository access: only `website`. Permissions: **Contents: Read and write**
+   and **Pull requests: Read and write**.
    (An org admin may need to approve it.) Note the expiry date; renew before it.
 2. Set **STUDIO_GITHUB_TOKEN** and restart.
-3. Each approved website post becomes one commit to `main` at its scheduled time:
-   `content/news/<slug>.md` plus photos in `assets/img/`. Cloudflare deploys it within minutes.
-   The commit message names the post and its approver.
+3. Each approved website post becomes one pull request at its scheduled time (branch
+   `studio/news-post-<id>`): `content/news/<slug>.md` plus photos in `assets/img/`. The website's
+   default-branch ruleset takes changes only through PRs whose checks pass, so the Studio waits for
+   the checks (about a minute) and squash-merges it; Cloudflare then deploys `main` within minutes.
+   If a check fails, the post is marked failed with a link to the PR. The commit message names the
+   post and its approver.
 
 ## 5. Dolibarr (monthly email)
 
