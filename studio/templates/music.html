@@ -16,7 +16,7 @@
         <input type="text" name="credit_line" value="{{ t.credit_line }}" placeholder="none" aria-label="Credit line" style="min-width:160px">
         <button type="submit">Save</button>
       </form>
-      {% else %}{{ t.credit_line or '—' }}{% endif %}
+      {% else %}{{ t.credit_line or '-' }}{% endif %}
       {% if t.credit_line and t.license in no_credit %}<div class="muted">Not added to captions: {{ t.license }} needs no credit.</div>{% endif %}
     </td>
     <td class="small mono">{{ '%d:%02d' | format((t.duration_s or 0) // 60, (t.duration_s or 0) % 60) }}</td>

@@ -12,7 +12,7 @@
 <div class="table-wrap"><table>
   <thead><tr><th>Sends</th><th>Subject</th><th>Kind</th><th>Status</th><th>Sent to</th></tr></thead>
   <tbody>{% for a in rows %}<tr>
-    <td class="small">{{ a.send_at | local if a.send_at else '—' }}</td>
+    <td class="small">{{ a.send_at | local if a.send_at else '-' }}</td>
     <td><a href="/announcements/{{ a.id }}">{{ a.subject or '(no subject)' }}</a></td>
     <td class="small">{{ a.kind }}</td>
     <td><span class="tag {{ {'needs_claude': 'accent', 'in_review': 'warn', 'approved': 'ok', 'sent': 'ok', 'failed': 'stop', 'cancelled': ''}.get(a.status, '') }}">{{ a.status | replace('_', ' ') }}</span></td>
