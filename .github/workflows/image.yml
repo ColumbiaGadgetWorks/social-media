@@ -1,8 +1,9 @@
 name: Test and publish image
 
+# Branch pushes are tested by their pull request; pushing on every branch as well ran each PR twice.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -24,8 +25,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
       - run: sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends ffmpeg
-      - run: pip install -r requirements.txt -r requirements-dev.txt ruff
+      - run: pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m playwright install --with-deps chromium
       - run: ruff check studio tests --select F,E9,B,I --ignore B008
       - run: python -m pytest -q

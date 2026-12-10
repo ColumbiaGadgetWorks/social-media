@@ -83,7 +83,7 @@ zips fail with "too big for the proxy".
 
 ## Install on Unraid
 
-The image is published to `ghcr.io/columbiagadgetworks/social-media:latest` on every push. Add the
+The image is published to `ghcr.io/columbiagadgetworks/social-media:latest` on every push to main. Add the
 template and icon:
 
 ```
