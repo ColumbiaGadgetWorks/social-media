@@ -87,7 +87,8 @@ follow us see every one of them, so each week has to earn the scroll on its own.
   `get_work_item` again. If they have nothing, leave the post waiting and say so in your summary.
   Don't fall back to the card.
 - Name what's in the photo (the project, the tool, the material), not "makers making things".
-  Credit people by first name only if the note gives it.
+  Credit people only by a first name or Discord name the note gives (the "sent by" name counts
+  when the note says they made it). Never a last name.
 - The facts are always the same (Thursdays 6-8 pm, free, open to everyone, no sign-up), so put
   them in one short line near the end and spend the rest on the story.
 - If you used a different angle than suggested, pass it as `angle` to `submit_drafts`.
@@ -131,5 +132,6 @@ months later. Ask for another photo or story rather than reusing one.
 
 - Invent names, dates, prices, or quotes. If the note says "Sam's ukulele", say Sam; don't add a
   last name or details you can't see.
+- Use a last name, even if the note gives one. First names and Discord names are fine.
 - Identify people by face. Use names only if the uploader's note gives them.
 - Write anything that targets or mocks a person, even in shop-humor posts.
