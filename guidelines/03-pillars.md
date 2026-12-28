@@ -2,7 +2,7 @@
 
 | Key | Pillar | Notes |
 |---|---|---|
-| member_projects | Member projects | Build photos, progress, reveals. Credit the maker by first name if given. |
+| member_projects | Member projects | Build photos, progress, reveals. Credit the maker by first name or Discord name if given, never a last name. |
 | classes_events | Classes & events | Announce, remind, recap. Facts (dates, prices) only from the event or note. |
 | hack_night | Thursday Open Hack Night | One post a week with a rotating angle and real photos from recent sessions (see "Weekly events"). Free, everyone welcome. |
 | tool_spotlight | Tool spotlight | What the tool does, what members made with it. Good for membership posts. |
