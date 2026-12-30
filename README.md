@@ -23,7 +23,8 @@ The full plan is in [`docs/plan.html`](docs/plan.html). This is **Phase 1**.
 - **Three emails, each switchable in Settings**: one "running low" email when only one approved
   post is left (then one a week while it stays that low), one when a post fails to publish, and one
   when the monthly email fails. There's no digest and no "last call". If an event changes while posts
-  about it are queued, they're removed from the queue.
+  about it are queued, they're removed from the queue. If a one-off event only gets a new name (a class
+  whose topic was picked), its queued posts go back to Claude for new wording and need approving again.
 - Roles (contributor, editor, approver, admin), reverse-proxy auth plus a Studio login, CSRF
   protection, and an activity log of every change.
 

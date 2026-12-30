@@ -195,8 +195,12 @@ def _logo_mark() -> Image.Image | None:
     return mark
 
 
+def _says_cancelled(title: str) -> bool:
+    return title.strip().lower().startswith(("cancelled", "canceled"))
+
+
 def is_cancelled(event: Event) -> bool:
-    return event.status == "cancelled" or event.title.strip().lower().startswith(("cancelled", "canceled"))
+    return event.status == "cancelled" or _says_cancelled(event.title)
 
 
 POSTER_RULE = (
@@ -504,7 +508,11 @@ def _clear_approval(post: Post) -> None:
 def handle_change(db: Session, event: Event, price: str, changes: list[str]) -> list[Post]:
     """The event changed while posts about it were queued: take those posts out of the queue rather than
     keep them with out-of-date facts. Posts that already published are left alone. A weekly event gets a
-    fresh post for the new details; for a one-off event, queue new posts if you still want them."""
+    fresh post for the new details; for a one-off event, queue new posts if you still want them.
+    A one-off event that only got a new name (a class whose topic was picked) keeps its posts, see below."""
+    if ("title" in changes and "start" not in changes and event.promote and not event.series
+            and not is_cancelled(event)):
+        return _send_back_renamed(db, event, changes)
     removed = []
     for post in _open_posts(event):
         post.status = "rejected"
@@ -516,6 +524,49 @@ def handle_change(db: Session, event: Event, price: str, changes: list[str]) -> 
         event.promos_created = False
     audit(db, SYSTEM, "event_changed", "event", event.id, changes=changes, posts=[p.id for p in removed])
     return removed
+
+
+def _send_back_renamed(db: Session, event: Event, changes: list[str]) -> list[Post]:
+    """Same event at the same time under a new name: its open posts go back to Claude for new wording. An
+    approved one needs approving again."""
+    returned = []
+    for post in _open_posts(event):
+        if post.status == "needs_claude" and post.purpose:  # not drafted yet, so its title is still the automatic one
+            post.title = f"{post.purpose.capitalize()}: {event.title}"[:200]
+        if post.source == "event" and post.purpose:
+            post.note = _note(event, post.purpose, post.angle)
+        post.status = "needs_claude"
+        post.review_comment = (f"The event is now called \"{event.title}\" (changed: {', '.join(changes)}). "
+                               "Update the post to match, then send it for review again.")
+        _clear_approval(post)
+        audit(db, SYSTEM, "returned_to_claude", "post", post.id, reason="event renamed", changes=changes)
+        returned.append(post)
+    audit(db, SYSTEM, "event_changed", "event", event.id, changes=changes, posts=[p.id for p in returned])
+    return returned
+
+
+def _find_renamed(db: Session, o: dict, occurrences: list[dict]) -> Event | None:
+    """The event this occurrence used to be, if it was only renamed. The website's feed builds each UID from the
+    start time and the title, so a new title arrives as a new UID while the old one disappears.
+
+    Only a clear one-to-one swap counts: one unknown one-off event in the feed, and one known one-off event gone
+    from it, at the same start. Weekly events and cancellations ("Cancelled: ...") are never matched."""
+    def one_off(x: dict) -> bool:
+        return not (x["recurring"] or x["series"] or x["cancelled"] or _says_cancelled(x["title"]))
+
+    if not one_off(o):
+        return None
+    in_feed = {x["uid"] for x in occurrences}
+    known = db.scalars(select(Event).where(Event.start == o["start"])).all()
+    gone = [e for e in known if e.uid not in in_feed and e.status == "active"]
+    known_uids = {e.uid for e in known}
+    arrived = [x for x in occurrences if x["start"] == o["start"] and x["uid"] not in known_uids]
+    if len(gone) != 1 or len(arrived) != 1:
+        return None
+    event = gone[0]
+    if event.recurring or event.series or is_cancelled(event) or event.all_day != o["all_day"]:
+        return None
+    return event
 
 
 def refresh_card(db: Session, event: Event, price: str = "") -> list[Post]:
@@ -741,6 +792,11 @@ def sync(db: Session, text: str) -> dict:
             # A one-off event that moved keeps its UID: that's a change, not a new event.
             event = db.scalar(select(Event).where(Event.uid == o["uid"], Event.status == "active",
                                                   Event.recurring.is_(False)))
+        renamed = None
+        if event is None and (renamed := _find_renamed(db, o, occurrences)) is not None:
+            event = renamed
+            audit(db, SYSTEM, "event_renamed", "event", event.id, old=event.title, new=o["title"])
+            event.uid = o["uid"]
         digest = facts_hash(o)
         price = o["directives"].get("price", "")
         if event is None:
@@ -773,6 +829,9 @@ def sync(db: Session, text: str) -> dict:
                 event.email_ok = o["directives"].get("email", "").lower() not in ("no", "false", "off")
                 handle_change(db, event, price, changes or ["details"])
                 result["changed"] += 1
+                if renamed and event.promote and not event.promos_created and event.start > now + timedelta(days=1):
+                    create_promos(db, event, price)  # its old name was one the Studio doesn't promote
+                    result["promoted"] += 1
             if refresh_card(db, event, price) or refresh_badges(db, event):
                 result["refreshed"] = result.get("refreshed", 0) + 1
         seen.add(event.id)
