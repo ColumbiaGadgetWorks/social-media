@@ -546,6 +546,121 @@ def test_deleted_event_is_cancelled_after_two_missing_syncs(app2):
             assert s.scalar(select(Event).where(Event.uid == "solder@cgw")).status == expected
 
 
+def site_feed(*events: tuple) -> str:
+    """Like the website's feed: the UID is made from the start and the title, so a new title is a new UID."""
+    return ics(*(vevent(f"{start}|{title}", start, summary=title, description=desc) for title, start, desc in events))
+
+
+CLASS, NAMED = "Free Public CGW Class", "Free Soldering Class"
+SIGNUP = "Free. 15 seats; sign up at https://columbiagadgetworks.org/classes/#class-2"
+
+
+def approve_new_post(s, post):
+    actor = adam(s)
+    post_svc.update_post(s, actor, post, versions=[{"channel": "facebook", "enabled": True, "body": "A free class!",
+                                                    "scheduled_at": db_mod.utcnow() + timedelta(days=5)}])
+    post_svc.submit_for_review(s, actor, post)
+    post_svc.approve(s, actor, post, post_svc.approval_hash(post))
+
+
+@pytest.mark.parametrize("announced", [False, True])
+def test_renamed_event_keeps_its_posts_and_is_not_a_cancellation(app2, announced):
+    with db_mod.session_scope() as s:
+        calendar_sync.sync(s, site_feed((CLASS, day(30), "")))
+    with db_mod.session_scope() as s:
+        event = s.scalar(select(Event))
+        event_id, old_card = event.id, event.card_media_id
+        announce, reminder = event.posts
+        announce_id, reminder_id = announce.id, reminder.id
+        approve_new_post(s, announce)
+        if announced:
+            announce.status = "done"
+            for v in announce.versions:
+                v.publish_state = "published"
+            approve_new_post(s, reminder)
+    with db_mod.session_scope() as s:
+        result = calendar_sync.sync(s, site_feed((NAMED, day(30), SIGNUP)))
+        assert (result["new"], result["changed"], result["cancelled"]) == (0, 1, 0)
+    for _ in range(2):  # the old name staying away is not a cancellation
+        with db_mod.session_scope() as s:
+            result = calendar_sync.sync(s, site_feed((NAMED, day(30), SIGNUP)))
+            assert (result["new"], result["changed"], result["cancelled"]) == (0, 0, 0)
+    with db_mod.session_scope() as s:
+        event = s.scalar(select(Event))  # still the only one
+        assert (event.id, event.title, event.status) == (event_id, NAMED, "active")
+        assert event.url == "https://columbiagadgetworks.org/classes/#class-2"
+        assert {p.id for p in event.posts} == {announce_id, reminder_id}
+        reminder = s.get(Post, reminder_id)
+        assert reminder.status == "needs_claude" and reminder.approved_hash is None
+        assert not post_svc.is_publishable(reminder)[0]
+        assert NAMED in reminder.review_comment and NAMED in reminder.note and event.url in reminder.note
+        assert event.card_media_id != old_card and reminder.media[0].id == event.card_media_id  # redrawn
+        announce = s.get(Post, announce_id)
+        if announced:
+            assert announce.status == "done" and announce.approved_hash
+        else:
+            assert announce.status == "needs_claude" and announce.approved_hash is None
+            assert reminder.title == f"Reminder: {NAMED}"  # never drafted, so the automatic title follows
+
+
+def test_rename_is_only_matched_when_it_is_clear(app2):
+    with db_mod.session_scope() as s:  # two events at the same time: a third name could be either one
+        calendar_sync.sync(s, site_feed((CLASS, day(30), ""), ("Bike repair", day(30), "")))
+    with db_mod.session_scope() as s:
+        result = calendar_sync.sync(s, site_feed((NAMED, day(30), ""), ("Sewing", day(30), "")))
+        assert (result["new"], result["changed"]) == (2, 0)
+    with db_mod.session_scope() as s:
+        assert {e.title for e in s.scalars(select(Event))} == {CLASS, "Bike repair", NAMED, "Sewing"}
+
+
+def test_rename_leaves_another_event_at_the_same_time_alone(app2):
+    with db_mod.session_scope() as s:
+        calendar_sync.sync(s, site_feed((CLASS, day(30), ""), ("Bike repair", day(30), "")))
+    with db_mod.session_scope() as s:
+        result = calendar_sync.sync(s, site_feed((NAMED, day(30), ""), ("Bike repair", day(30), "")))
+        assert (result["new"], result["changed"]) == (0, 1)
+    with db_mod.session_scope() as s:
+        assert sorted(e.title for e in s.scalars(select(Event))) == ["Bike repair", NAMED]
+
+
+def test_new_event_beside_an_existing_one_is_not_a_rename(app2):
+    with db_mod.session_scope() as s:
+        calendar_sync.sync(s, site_feed((CLASS, day(30), "")))
+    with db_mod.session_scope() as s:
+        result = calendar_sync.sync(s, site_feed((CLASS, day(30), ""), (NAMED, day(30), "")))
+        assert (result["new"], result["changed"]) == (1, 0)
+
+
+def test_cancelled_in_the_title_is_still_a_cancellation(app2):
+    with db_mod.session_scope() as s:
+        calendar_sync.sync(s, site_feed((CLASS, day(30), "")))
+    for _ in range(2):
+        with db_mod.session_scope() as s:
+            calendar_sync.sync(s, site_feed((f"Cancelled: {CLASS}", day(30), "")))
+    with db_mod.session_scope() as s:
+        old, notice = s.scalars(select(Event).order_by(Event.id)).all()
+        assert old.status == "cancelled" and {p.status for p in old.posts} == {"rejected"}
+        assert calendar_sync.is_cancelled(notice) and [p.purpose for p in notice.posts] == ["announce"]
+
+
+def test_one_weekly_date_with_another_name_is_not_a_rename(app2):
+    with db_mod.session_scope() as s:
+        calendar_sync.sync(s, site_feed(*(("Open Hack Night", day(d), "") for d in (12, 19, 26))))
+    with db_mod.session_scope() as s:
+        result = calendar_sync.sync(s, site_feed(("Open Hack Night", day(12), ""), ("Game night", day(19), ""),
+                                                 ("Open Hack Night", day(26), "")))
+        assert (result["new"], result["changed"]) == (1, 0)
+
+
+def test_renamed_from_an_unpromoted_name_gets_its_posts(app2):
+    with db_mod.session_scope() as s:
+        calendar_sync.sync(s, site_feed(("Quarterly board meeting", day(30), "")))
+        assert not s.scalar(select(Event)).posts
+    with db_mod.session_scope() as s:
+        assert calendar_sync.sync(s, site_feed((NAMED, day(30), "")))["promoted"] == 1
+        assert [p.purpose for p in s.scalar(select(Event)).posts] == ["announce", "reminder"]
+
+
 def test_event_card_renders(app2, tmp_path):
     start = db_mod.utcnow() + timedelta(days=10)
     event = Event(title="Intro to Soldering: make a blinky badge you can wear home the same night",
