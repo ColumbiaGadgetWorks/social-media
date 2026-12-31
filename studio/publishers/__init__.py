@@ -13,8 +13,10 @@ from ..db import utcnow
 from ..models import AppSetting, ChannelVersion, Post
 from ..posts import finish_if_complete, is_publishable
 from ..security import Actor, audit
+from .bluesky import MaybePublished
 
 log = logging.getLogger(__name__)
+CHECK_FIRST = "This may already be posted. Look at the channel before you retry, or it could go out twice."
 DEFAULT_RETRIES = 3  # how many more times to try a post that failed to publish (Settings can change it; 0 = never retry)
 MAX_RETRIES = 10
 
@@ -103,7 +105,17 @@ def publish_due(db: Session, factories: dict[str, Callable] | None = None) -> li
     failed: list[ChannelVersion] = []
     system = Actor.system()
     attempts_allowed = max_retries(db) + 1  # the first try plus the retries
+    # Still "publishing" means the Studio stopped in the middle of an earlier pass, so nobody knows if it went out.
+    for version in db.scalars(select(ChannelVersion).where(ChannelVersion.publish_state == "publishing")).all():
+        _maybe_published(db, system, version, "The Studio stopped while posting this")
+        failed.append(version)
+        db.commit()
     for version in due_versions(db):
+        # A pass can take minutes: someone may have withdrawn the post, or skipped the channel, since it began.
+        db.refresh(version)
+        db.refresh(version.post)
+        if version.publish_state != "pending" or not version.enabled or version.post.status != "approved":
+            continue
         ok, reason = is_publishable(version.post)
         if not ok:
             # Defense in depth: never send content that doesn't match its approval.
@@ -116,9 +128,20 @@ def publish_due(db: Session, factories: dict[str, Callable] | None = None) -> li
         try:
             if version.channel not in clients:
                 clients[version.channel] = factories[version.channel](db)
+            if version.channel != "website":  # the website finds its own earlier pull request, so it can't post twice
+                version.publish_state = "publishing"
+                db.commit()
             url, external_id = clients[version.channel].publish(version)
+        except MaybePublished as exc:
+            log.warning("post %s may or may not be on %s: %s", version.post_id, version.channel, exc)
+            clients.pop(version.channel, None)
+            _maybe_published(db, system, version, str(exc))
+            failed.append(version)
+            db.commit()
+            continue
         except Exception as exc:
             log.warning("publishing post %s to %s failed: %s", version.post_id, version.channel, exc)
+            version.publish_state = "pending"
             version.attempts += 1
             version.last_error = str(exc)[:500]
             clients.pop(version.channel, None)
@@ -138,6 +161,13 @@ def publish_due(db: Session, factories: dict[str, Callable] | None = None) -> li
         finish_if_complete(db, version.post)
         db.commit()
     return failed
+
+
+def _maybe_published(db: Session, actor: Actor, version: ChannelVersion, why: str) -> None:
+    version.publish_state = "failed"
+    version.attempts += 1
+    version.last_error = f"{why}. {CHECK_FIRST}"[:500]
+    audit(db, actor, "publish_uncertain", "post", version.post_id, channel=version.channel, error=version.last_error)
 
 
 def retry(db: Session, actor: Actor, version: ChannelVersion) -> None:

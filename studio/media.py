@@ -57,7 +57,10 @@ def store_upload(db: Session, stream: BinaryIO, filename: str, content_type: str
         raise MediaError(f"{filename}: only photos and videos can be uploaded")
 
     folder = datetime.now().strftime("%Y/%m")
-    suffix = Path(filename).suffix.lower() or mimetypes.guess_extension(mime) or ""
+    suffix = Path(filename).suffix.lower()
+    if kind_for(mimetypes.guess_type(f"x{suffix}")[0] or "") != kind:
+        # Not a photo or video extension (say, .html): the file is served by its extension, so it must match its type.
+        suffix = mimetypes.guess_extension(mime) or ""
     rel = f"originals/{folder}/{uuid.uuid4().hex}{suffix}"
     dest = abs_path(rel)
     dest.parent.mkdir(parents=True, exist_ok=True)

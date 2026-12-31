@@ -21,7 +21,7 @@ from .. import public_media
 from ..db import session_scope, settings, utcnow
 from ..media import abs_path
 from ..models import ChannelVersion, Credential
-from .bluesky import PublishError
+from .bluesky import PublishError, post_once
 
 AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
@@ -198,8 +198,11 @@ class LinkedInClient:
         self.headers = {"Authorization": f"Bearer {token}", "LinkedIn-Version": api_version(),
                         "X-Restli-Protocol-Version": "2.0.0"}
 
-    def _call(self, method: str, path: str, **kw) -> httpx.Response:
-        r = self.http.request(method, f"{API}{path}", headers=self.headers, **kw)
+    def _call(self, method: str, path: str, posts: bool = False, **kw) -> httpx.Response:
+        def send():
+            return self.http.request(method, f"{API}{path}", headers=self.headers, **kw)
+
+        r = post_once(send, "LinkedIn") if posts else send()
         if r.status_code == 401:
             raise PublishError("LinkedIn sign-in expired: Settings → Connect LinkedIn again")
         if r.status_code == 426 or "NONEXISTENT_VERSION" in r.text[:500]:
@@ -263,6 +266,6 @@ class LinkedInClient:
         elif images:
             post["content"] = {"multiImage": {"images": [{"id": self._upload_image(m), "altText": m.alt_text[:4086]}
                                                          for m in images]}}
-        r = self._call("POST", "/posts", json=post)
+        r = self._call("POST", "/posts", posts=True, json=post)
         urn = r.headers.get("x-restli-id") or r.headers.get("x-linkedin-id") or ""
         return f"https://www.linkedin.com/feed/update/{urn}/", urn

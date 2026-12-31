@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import smtplib
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs
 
@@ -166,6 +167,55 @@ def test_send_resumes_without_duplicates(app3):
     with db_mod.session_scope() as s:
         sent = ann_mod.send(s, s.get(Announcement, ann_id), dolibarr=FakeDolibarr().client(), pause=0)
     assert sent == 1 and [m["To"] for m in mailer.outbox] == ["cy@example.org"]
+
+
+class FlakySmtp:
+    """Stands in for smtplib.SMTP: drops the connection on the sends whose number is in `drop`."""
+
+    drop: set = set()
+    count = 0
+    sent: list = []
+
+    def __init__(self, *a, **k):
+        pass
+
+    def starttls(self):
+        pass
+
+    def login(self, *a):
+        pass
+
+    def quit(self):
+        raise smtplib.SMTPServerDisconnected("already closed")
+
+    def send_message(self, msg):
+        FlakySmtp.count += 1
+        if FlakySmtp.count in FlakySmtp.drop:
+            raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+        FlakySmtp.sent.append(msg["To"])
+
+
+def test_newsletter_survives_a_lost_mail_connection(app3, monkeypatch):
+    monkeypatch.setattr(db_mod.settings(), "mail_backend", "smtp")
+    monkeypatch.setattr(ann_mod.smtplib, "SMTP", FlakySmtp)
+    ann_id = approved_email(db_mod.utcnow() - timedelta(minutes=1))
+    # The second address fails twice: the send stops, keeps what went out, and stays due.
+    FlakySmtp.drop, FlakySmtp.count, FlakySmtp.sent = {2, 3}, 0, []
+    with db_mod.session_scope() as s:
+        with pytest.raises(ann_mod.ConnectionLost):
+            ann_mod.send(s, s.get(Announcement, ann_id), dolibarr=FakeDolibarr().client(), pause=0)
+        s.rollback()
+        assert s.get(Announcement, ann_id).status == "approved"
+    assert FlakySmtp.sent == ["ann@example.org"]
+    # An address that failed before is tried again, and nobody gets it twice.
+    with db_mod.session_scope() as s:
+        s.add(AnnouncementRecipient(announcement_id=ann_id, email="cy@example.org", contact_id=12, status="failed"))
+    FlakySmtp.drop, FlakySmtp.count = {1}, 0  # one drop: it connects again by itself
+    with db_mod.session_scope() as s:
+        assert ann_mod.send(s, s.get(Announcement, ann_id), dolibarr=FakeDolibarr().client(), pause=0) == 1
+        a = s.get(Announcement, ann_id)
+        assert a.status == "sent" and a.recipient_count == 2
+    assert FlakySmtp.sent == ["ann@example.org", "cy@example.org"]
 
 
 def test_unsent_if_tampered(app3):

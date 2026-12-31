@@ -587,6 +587,10 @@ class _Transport:
     """One SMTP connection for a whole send (or the in-memory outbox in tests)."""
 
     def __enter__(self):
+        self.connect()
+        return self
+
+    def connect(self) -> None:
         s = settings()
         self.smtp = None
         if s.mail_backend == "smtp":
@@ -595,7 +599,6 @@ class _Transport:
                 self.smtp.starttls()
             if s.smtp_user:
                 self.smtp.login(s.smtp_user, s.smtp_password)
-        return self
 
     def send(self, msg: EmailMessage) -> None:
         if self.smtp is not None:
@@ -607,7 +610,10 @@ class _Transport:
 
     def __exit__(self, *exc):
         if self.smtp is not None:
-            self.smtp.quit()
+            try:
+                self.smtp.quit()
+            except (smtplib.SMTPException, OSError):
+                pass  # the connection is gone already; what was sent is sent
 
 
 def send_test(ann: Announcement, to: str, db: Session | None = None) -> None:
@@ -645,24 +651,54 @@ def recipients(db: Session, dolibarr: Dolibarr | None = None) -> list[dict]:
     return [r for r in (dolibarr or Dolibarr()).recipients() if r["email"].lower() not in pending]
 
 
+class ConnectionLost(AnnouncementError):
+    """The mail server went away in the middle of a send."""
+
+
+def _connection_lost(exc: OSError) -> bool:
+    """Not a reply about one address (those are SMTPExceptions too), but the connection itself."""
+    return isinstance(exc, (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError)) or not isinstance(exc, smtplib.SMTPException)
+
+
 def send(db: Session, ann: Announcement, dolibarr: Dolibarr | None = None, pause: float = 0.2) -> int:
-    """Send to the list. Safe to resume: addresses already sent to are skipped."""
+    """Send to the list. Safe to resume: addresses already sent to are skipped, and failed ones are tried again.
+    After a lost connection it connects again; if that doesn't help, it stops and leaves the email approved, so
+    the next pass carries on from there."""
     ok, reason = is_sendable(ann)
     if not ok:
         raise AnnouncementError(f"Not sending: {reason}.")
     dol = dolibarr or Dolibarr()
-    already = {r.email.lower() for r in db.scalars(
-        select(AnnouncementRecipient).where(AnnouncementRecipient.announcement_id == ann.id,
-                                            AnnouncementRecipient.status == "sent"))}
+    known = {r.email.lower(): r for r in db.scalars(
+        select(AnnouncementRecipient).where(AnnouncementRecipient.announcement_id == ann.id))}
     sent = 0
     with _Transport() as t:
         for r in recipients(db, dol):
-            if r["email"].lower() in already:
+            row = known.get(r["email"].lower())
+            if row is not None and row.status == "sent":
                 continue
-            row = AnnouncementRecipient(announcement_id=ann.id, email=r["email"], contact_id=r["contact_id"])
+            if row is None:
+                row = AnnouncementRecipient(announcement_id=ann.id, email=r["email"], contact_id=r["contact_id"])
+                known[r["email"].lower()] = row
             try:
-                t.send(build_message(ann, r["email"]))
+                message = build_message(ann, r["email"])
+                try:
+                    t.send(message)
+                except OSError as exc:
+                    if not _connection_lost(exc):
+                        raise
+                    log.warning("announcement %s: mail server connection lost (%s); connecting again", ann.id, exc)
+                    try:
+                        t.connect()
+                        t.send(message)
+                    except OSError as again:
+                        if not _connection_lost(again):
+                            raise
+                        raise ConnectionLost(f"The mail server connection was lost after {sent} emails ({again}). "
+                                             "The rest go out on the next try.") from again
+                row.status, row.error, row.sent_at = "sent", "", utcnow()
                 sent += 1
+            except ConnectionLost:
+                raise
             except Exception as exc:
                 row.status, row.error = "failed", str(exc)[:300]
             db.add(row)
