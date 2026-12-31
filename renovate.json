@@ -3,5 +3,13 @@
   "extends": [
     "local>ColumbiaGadgetWorks/renovate-config",
     "local>ColumbiaGadgetWorks/renovate-config:automerge"
+  ],
+  "packageRules": [
+    {
+      "description": "The tests run on the Python version of the image: both change in one PR, merged by hand",
+      "matchDepNames": ["python"],
+      "groupName": "Python",
+      "automerge": false
+    }
   ]
 }
