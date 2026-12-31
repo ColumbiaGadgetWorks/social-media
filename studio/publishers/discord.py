@@ -18,7 +18,7 @@ from .. import public_media
 from ..db import settings
 from ..media import abs_path
 from ..models import ChannelVersion
-from .bluesky import PublishError
+from .bluesky import PublishError, post_once
 
 API = "https://discord.com/api/v10"
 ANNOUNCEMENT = 5  # Discord channel type for announcement (news) channels
@@ -39,8 +39,11 @@ class DiscordClient:
         info = self._call("GET", f"/channels/{self.channel}")
         self.guild, self.kind = info.get("guild_id", ""), info.get("type")
 
-    def _call(self, method: str, path: str, **kw) -> dict:
-        r = self.http.request(method, f"{API}{path}", headers=self.headers, **kw)
+    def _call(self, method: str, path: str, posts: bool = False, **kw) -> dict:
+        def send():
+            return self.http.request(method, f"{API}{path}", headers=self.headers, **kw)
+
+        r = post_once(send, "Discord") if posts else send()
         if r.status_code == 429:
             raise PublishError("Discord rate limit; trying again shortly")
         if r.status_code in (401, 403):
@@ -75,14 +78,14 @@ class DiscordClient:
                                    for i, (name, _, _) in enumerate(files)]}
         if files:
             parts = {f"files[{i}]": (name, data, mime) for i, (name, data, mime) in enumerate(files)}
-            msg = self._call("POST", f"/channels/{self.channel}/messages",
+            msg = self._call("POST", f"/channels/{self.channel}/messages", posts=True,
                              data={"payload_json": json.dumps(payload)}, files=parts)
         else:
-            msg = self._call("POST", f"/channels/{self.channel}/messages", json=payload)
+            msg = self._call("POST", f"/channels/{self.channel}/messages", posts=True, json=payload)
         if self.kind == ANNOUNCEMENT:  # also reach servers that follow #shop-news
             try:
                 self._call("POST", f"/channels/{self.channel}/messages/{msg['id']}/crosspost")
-            except PublishError:
+            except (PublishError, httpx.HTTPError):
                 pass  # the message is up in our own channel either way
         url = f"https://discord.com/channels/{self.guild or '@me'}/{self.channel}/{msg['id']}"
         return url, msg["id"]

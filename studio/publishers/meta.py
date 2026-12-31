@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from .. import public_media
 from ..db import settings, utcnow
 from ..models import ChannelVersion, Credential, MediaAsset
-from .bluesky import PublishError
+from .bluesky import PublishError, post_once
 
 THREADS_BASE = "https://graph.threads.net/v1.0"
 POLL_SECONDS = 5
@@ -32,13 +32,23 @@ class _Graph:
         self.http = http or httpx.Client(timeout=120)
         self.sleep = sleep
 
-    def call(self, method: str, path: str, **params) -> dict:
+    def permalink(self, media_id: str) -> str:
+        """The post is already up here, so a failure only means its link is missing."""
+        try:
+            return self.call("GET", media_id, fields="permalink").get("permalink", "")
+        except (PublishError, httpx.HTTPError):
+            return ""
+
+    def call(self, method: str, path: str, posts: bool = False, **params) -> dict:
         params = {k: v for k, v in params.items() if v is not None}
         params["access_token"] = self.token
         if method == "GET":
             r = self.http.get(f"{self.base}/{path}", params=params)
         else:
-            r = self.http.post(f"{self.base}/{path}", data=params)
+            def send():
+                return self.http.post(f"{self.base}/{path}", data=params)
+
+            r = post_once(send, "Meta") if posts else send()
         try:
             body = r.json()
         except ValueError:
@@ -87,17 +97,17 @@ class FacebookClient:
         text = version.full_text
         images, video = _media(version)
         if video:
-            res = self.g.call("POST", f"{self.page}/videos", file_url=public_media.url(video, "video"), description=text)
+            res = self.g.call("POST", f"{self.page}/videos", posts=True, file_url=public_media.url(video, "video"), description=text)
             return f"https://www.facebook.com/{self.page}/videos/{res['id']}", res["id"]
         if len(images) == 1:
-            res = self.g.call("POST", f"{self.page}/photos", url=public_media.url(images[0], "jpg"), message=text)
+            res = self.g.call("POST", f"{self.page}/photos", posts=True, url=public_media.url(images[0], "jpg"), message=text)
             post_id = res.get("post_id") or res["id"]
             return f"https://www.facebook.com/{post_id}", post_id
         attached = {}
         for i, img in enumerate(images):
             res = self.g.call("POST", f"{self.page}/photos", url=public_media.url(img, "jpg"), published="false")
             attached[f"attached_media[{i}]"] = json.dumps({"media_fbid": res["id"]})
-        res = self.g.call("POST", f"{self.page}/feed", message=text, **attached)
+        res = self.g.call("POST", f"{self.page}/feed", posts=True, message=text, **attached)
         return f"https://www.facebook.com/{res['id']}", res["id"]
 
 
@@ -129,9 +139,8 @@ class InstagramClient:
                                     children=",".join(children), caption=caption)["id"]
         else:
             raise PublishError("Instagram posts need a photo or video")
-        media_id = self.g.call("POST", f"{self.user}/media_publish", creation_id=container)["id"]
-        permalink = self.g.call("GET", media_id, fields="permalink").get("permalink", "")
-        return permalink, media_id
+        media_id = self.g.call("POST", f"{self.user}/media_publish", posts=True, creation_id=container)["id"]
+        return self.g.permalink(media_id), media_id
 
 
 def threads_token(db: Session | None = None) -> str:
@@ -174,9 +183,8 @@ class ThreadsClient:
             self.g.wait_ready(container, "status")
         else:
             container = self._container(media_type="TEXT", text=text)
-        media_id = self.g.call("POST", f"{self.user}/threads_publish", creation_id=container)["id"]
-        permalink = self.g.call("GET", media_id, fields="permalink").get("permalink", "")
-        return permalink, media_id
+        media_id = self.g.call("POST", f"{self.user}/threads_publish", posts=True, creation_id=container)["id"]
+        return self.g.permalink(media_id), media_id
 
 
 def refresh_threads_token(db: Session, http: httpx.Client | None = None, max_age_days: int = 20) -> bool:

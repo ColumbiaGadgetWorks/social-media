@@ -110,6 +110,55 @@ def test_failures_retry_then_email(approved_post):
     assert sum("Publishing failed" in m["Subject"] for m in mailer.outbox) == 1
 
 
+@pytest.mark.parametrize("answer", ["timeout", "server error"])
+def test_no_second_try_when_the_post_may_be_up(approved_post, answer):
+    calls, good = [], fake_bluesky([])
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("createRecord"):
+            if answer == "timeout":
+                raise httpx.ReadTimeout("no answer", request=request)
+            return httpx.Response(502)
+        return good._transport.handle_request(request)
+
+    for _ in range(3):
+        with db_mod.session_scope() as s:
+            publishers.publish_due(s, {"bluesky": lambda db: BlueskyClient(httpx.Client(transport=httpx.MockTransport(handler)))})
+    assert sum(c.endswith("createRecord") for c in calls) == 1
+    with db_mod.session_scope() as s:
+        v = s.get(Post, approved_post).version("bluesky")
+        assert v.publish_state == "failed" and publishers.CHECK_FIRST in v.last_error
+
+
+def test_no_second_try_after_a_crash_while_posting(approved_post):
+    with db_mod.session_scope() as s:
+        s.get(Post, approved_post).version("bluesky").publish_state = "publishing"
+    with db_mod.session_scope() as s:
+        failed = publishers.publish_due(s, {"bluesky": lambda db: pytest.fail("must not post")})
+        assert [v.publish_state for v in failed] == ["failed"]
+
+
+def test_a_missing_link_does_not_repost(app):
+    """Threads and Instagram: the post is up, only asking for its address fails."""
+    from studio.publishers.meta import _Graph
+
+    g = _Graph("https://graph.test", "t", httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500))))
+    assert g.permalink("123") == ""
+
+
+def test_upload_extension_must_match_its_type(app):
+    import io
+
+    from studio.media import store_upload
+
+    make_user("adam", "admin")
+    with db_mod.session_scope() as s:
+        asset = store_upload(s, io.BytesIO(b"<script>alert(1)</script>"), "x.html", "image/jpeg", 1)
+        assert asset.path.endswith((".jpg", ".jpeg"))
+        assert store_upload(s, io.BytesIO(jpeg_bytes()), "a.JPG", "image/jpeg", 1).path.endswith(".jpg")
+
+
 def at_local(monkeypatch, when: datetime):
     utc = when.replace(tzinfo=db_mod.settings().timezone).astimezone(__import__("datetime").UTC).replace(tzinfo=None)
     monkeypatch.setattr(timeutil, "utcnow", lambda: utc)

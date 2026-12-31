@@ -18,6 +18,25 @@ URL_RE = re.compile(rb"https?://[^\s<>\"')\]]+")
 TAG_RE = re.compile(rb"(?:^|\s)(#[^\d\s#][^\s#]*)")
 
 
+class MaybePublished(Exception):
+    """The request that makes the post public was sent, but no clear answer came back, so the post may be up.
+    Never retried by itself: a second try could post it twice."""
+
+
+def post_once(send, what: str) -> httpx.Response:
+    """Run the one request that makes a post public. A failed connection means nothing was sent, which is safe to
+    retry; anything else without a clear answer is not."""
+    try:
+        r = send()
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        raise
+    except httpx.TransportError as exc:
+        raise MaybePublished(f"{what} didn't answer ({type(exc).__name__})") from exc
+    if r.status_code >= 500:
+        raise MaybePublished(f"{what} answered with a server error (HTTP {r.status_code})")
+    return r
+
+
 class PublishError(Exception):
     pass
 
@@ -115,11 +134,11 @@ class BlueskyClient:
                 blob, w, h = self.upload_image(m.path)
                 embeds.append({"alt": m.alt_text or m.description or "", "image": blob, "aspectRatio": {"width": w, "height": h}})
             record["embed"] = {"$type": "app.bsky.embed.images", "images": embeds}
-        r = self.http.post(
+        r = post_once(lambda: self.http.post(
             f"{self.service}/xrpc/com.atproto.repo.createRecord",
             json={"repo": self.did, "collection": "app.bsky.feed.post", "record": record},
             headers=self.headers,
-        )
+        ), "Bluesky")
         self._check(r, "post")
         uri = r.json()["uri"]
         rkey = uri.rsplit("/", 1)[-1]

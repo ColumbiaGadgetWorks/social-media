@@ -567,7 +567,10 @@ def media_file(request: Request, media_id: int, variant: str, db: Session = Depe
         rel = None
     if not rel:
         return Response(status_code=404)
-    return FileResponse(abs_path(rel), headers={"Cache-Control": "private, max-age=3600"})
+    # Uploads from before extensions were checked could still be named like a web page: never let one run here.
+    headers = {"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff",
+               "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"}
+    return FileResponse(abs_path(rel), headers=headers, media_type=asset.mime if rel == asset.path else None)
 
 
 # --- posts ---------------------------------------------------------------
